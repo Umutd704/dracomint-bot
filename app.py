@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import time
+import secrets
 from urllib.parse import parse_qsl
 
 import requests
@@ -328,7 +329,7 @@ def api_spin():
     if now - int(user["last_spin"]) < 86400:
         return jsonify({"error": "cooldown"}), 400
     prizes = [100, 300, 500, 0]
-    gain = prizes[int(time.time_ns()) % len(prizes)]
+    gain = prizes[secrets.randbelow(len(prizes))]
     with get_db() as conn:
         conn.execute(
             "UPDATE users SET balance = balance + ?, last_spin = ? WHERE tg_id = ?",
