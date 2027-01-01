@@ -72,7 +72,13 @@ def init_db() -> None:
                 created_at INTEGER NOT NULL
             )
             """
-        )
+                with get_db() as conn:
+            try:
+               conn.execute("ALTER TABLE users ADD COLUMN vip_tickets INTEGER DEFAULT 0")
+            except Exception:
+                pass
+            
+        
 
 
 def verify_init_data(init_data: str, max_age_sec: int = 86400) -> dict | None:
