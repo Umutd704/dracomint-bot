@@ -17,9 +17,13 @@ def webhook():
     data = request.get_json(silent=True) or {}
     cq = data.get("callback_query")
     if cq:
-        requests.post(
+        r = requests.post(
             f"{API}/answerCallbackQuery",
-            json={"callback_query_id": cq["id"], "url": GAME_URL},
+            json={
+                "callback_query_id": cq["id"],
+                "url": GAME_URL,
+            },
             timeout=10,
         )
+        print("ANSWER_CB:", r.status_code, r.text, flush=True)
     return "ok", 200
