@@ -19,6 +19,12 @@ WEB_APP_URL = "https://umutd704.github.io/dracomint-game2/"
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 DB_PATH = os.environ.get("DB_PATH", "dracomint.db")
 
+ADMIN_TG_IDS = {
+    int(x.strip())
+    for x in os.environ.get("ADMIN_TG_IDS", "").split(",")
+    if x.strip().isdigit()
+}
+
 RATE_DC_PER_USDT = 1000
 MIN_WITHDRAW_DC = 1000
 TRC20_REGEX = re.compile(r"^T[1-9A-HJ-NP-Za-km-z]{33}$")
@@ -109,6 +115,16 @@ def hourly_rate(owned: dict) -> int:
     return sum(int(owned.get(k, 0)) * v["rate"] for k, v in DRAGONS.items())
 
 
+def send_message(chat_id: int, text: str) -> None:
+    if not BOT_TOKEN:
+        return
+    requests.post(
+        f"{TELEGRAM_API}/sendMessage",
+        json={"chat_id": chat_id, "text": text},
+        timeout=10,
+    )
+
+
 def send_webapp_button(chat_id: int) -> None:
     if not BOT_TOKEN:
         return
@@ -122,6 +138,87 @@ def send_webapp_button(chat_id: int) -> None:
         },
     }
     requests.post(f"{TELEGRAM_API}/sendMessage", json=payload, timeout=10)
+
+
+def handle_admin_command(chat_id: int, user_id: int, text: str) -> bool:
+    parts = text.split()
+    cmd = parts[0].lower() if parts else ""
+    if cmd not in {"/withdrawals", "/approve", "/reject"}:
+        return False
+
+    if user_id not in ADMIN_TG_IDS:
+        send_message(chat_id, "Bu komut yalnızca yetkili yöneticiye açıktır.")
+        return True
+
+    if cmd == "/withdrawals":
+        with get_db() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, tg_id, dc_amount, usdt_amount, trc20_address
+                FROM withdrawals
+                WHERE status = 'pending'
+                ORDER BY id ASC
+                LIMIT 20
+                """
+            ).fetchall()
+        if not rows:
+            send_message(chat_id, "Bekleyen çekim talebi yok.")
+            return True
+        lines = ["Bekleyen Çekim Talepleri:"]
+        for r in rows:
+            lines.append(
+                f"#{r['id']} • tg:{r['tg_id']} • {r['dc_amount']} DC ({r['usdt_amount']} USDT) • {r['trc20_address']}"
+            )
+        lines.append("Onay: /approve <id> | Red: /reject <id>")
+        send_message(chat_id, "\n".join(lines))
+        return True
+
+    if len(parts) < 2 or not parts[1].isdigit():
+        send_message(chat_id, f"Kullanım: {cmd} <id>")
+        return True
+
+    req_id = int(parts[1])
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id, tg_id, dc_amount, usdt_amount, trc20_address, status FROM withdrawals WHERE id = ?",
+            (req_id,),
+        ).fetchone()
+        if not row:
+            send_message(chat_id, f"#{req_id} numaralı talep bulunamadı.")
+            return True
+        if row["status"] != "pending":
+            send_message(chat_id, f"#{req_id} zaten '{row['status']}' durumunda.")
+            return True
+
+        if cmd == "/approve":
+            conn.execute(
+                "UPDATE withdrawals SET status = 'approved' WHERE id = ? AND status = 'pending'",
+                (req_id,),
+            )
+            send_message(
+                chat_id,
+                f"#{req_id} onaylandı. Manuel gönderim: {row['usdt_amount']} USDT -> {row['trc20_address']}",
+            )
+            send_message(
+                row["tg_id"],
+                f"✅ Çekim talebin #{req_id} onaylandı ({row['usdt_amount']} USDT).",
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE withdrawals SET status = 'rejected' WHERE id = ? AND status = 'pending'",
+                (req_id,),
+            )
+            if cur.rowcount > 0:
+                conn.execute(
+                    "UPDATE users SET balance = balance + ? WHERE tg_id = ?",
+                    (row["dc_amount"], row["tg_id"]),
+                )
+            send_message(chat_id, f"#{req_id} reddedildi ve {row['dc_amount']} DC iade edildi.")
+            send_message(
+                row["tg_id"],
+                f"❌ Çekim talebin #{req_id} reddedildi ve {row['dc_amount']} DC bakiyene iade edildi.",
+            )
+    return True
 
 
 def auth_user():
@@ -144,7 +241,10 @@ def webhook():
     message = data.get("message") or data.get("edited_message")
     if message:
         chat_id = message["chat"]["id"]
+        user_id = (message.get("from") or {}).get("id", 0)
         text = (message.get("text") or "").strip()
+        if handle_admin_command(chat_id, user_id, text):
+            return "ok", 200
         if text == "/start" or text.startswith("/start "):
             send_webapp_button(chat_id)
     return "ok", 200
@@ -229,47 +329,4 @@ def api_spin():
         return jsonify({"error": "cooldown"}), 400
     prizes = [100, 300, 500, 0]
     gain = prizes[int(time.time_ns()) % len(prizes)]
-    with get_db() as conn:
-        conn.execute(
-            "UPDATE users SET balance = balance + ?, last_spin = ? WHERE tg_id = ?",
-            (gain, now, user["tg_id"]),
-        )
-    return api_state()
-
-
-@app.post("/api/withdraw")
-def api_withdraw():
-    user, err = auth_user()
-    if err:
-        return err
-    body = request.get_json(silent=True) or {}
-    dc_amount = int(body.get("dc_amount", 0) or 0)
-    address = (body.get("trc20_address") or "").strip()
-
-    if dc_amount < MIN_WITHDRAW_DC:
-        return jsonify({"error": "min_withdraw_1000"}), 400
-    if not TRC20_REGEX.match(address):
-        return jsonify({"error": "invalid_trc20"}), 400
-
-    usdt_amount = round(dc_amount / RATE_DC_PER_USDT, 4)
-    now = int(time.time())
-
-    with get_db() as conn:
-        cur = conn.execute(
-            "UPDATE users SET balance = balance - ? WHERE tg_id = ? AND balance >= ?",
-            (dc_amount, user["tg_id"], dc_amount),
-        )
-        if cur.rowcount == 0:
-            return jsonify({"error": "insufficient_balance"}), 400
-        conn.execute(
-            "INSERT INTO withdrawals (tg_id, dc_amount, usdt_amount, trc20_address, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
-            (user["tg_id"], dc_amount, usdt_amount, address, now),
-        )
-    return api_state()
-
-
-init_db()
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    with get_db() as conn
