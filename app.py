@@ -329,4 +329,47 @@ def api_spin():
         return jsonify({"error": "cooldown"}), 400
     prizes = [100, 300, 500, 0]
     gain = prizes[int(time.time_ns()) % len(prizes)]
-    with get_db() as conn
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE users SET balance = balance + ?, last_spin = ? WHERE tg_id = ?",
+            (gain, now, user["tg_id"]),
+        )
+    return api_state()
+
+
+@app.post("/api/withdraw")
+def api_withdraw():
+    user, err = auth_user()
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    dc_amount = int(body.get("dc_amount", 0) or 0)
+    address = (body.get("trc20_address") or "").strip()
+
+    if dc_amount < MIN_WITHDRAW_DC:
+        return jsonify({"error": "min_withdraw_1000"}), 400
+    if not TRC20_REGEX.match(address):
+        return jsonify({"error": "invalid_trc20"}), 400
+
+    usdt_amount = round(dc_amount / RATE_DC_PER_USDT, 4)
+    now = int(time.time())
+
+    with get_db() as conn:
+        cur = conn.execute(
+            "UPDATE users SET balance = balance - ? WHERE tg_id = ? AND balance >= ?",
+            (dc_amount, user["tg_id"], dc_amount),
+        )
+        if cur.rowcount == 0:
+            return jsonify({"error": "insufficient_balance"}), 400
+        conn.execute(
+            "INSERT INTO withdrawals (tg_id, dc_amount, usdt_amount, trc20_address, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
+            (user["tg_id"], dc_amount, usdt_amount, address, now),
+        )
+    return api_state()
+
+
+init_db()
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
