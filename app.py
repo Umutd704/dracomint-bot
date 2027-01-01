@@ -55,6 +55,7 @@ def init_db() -> None:
                 owned_json TEXT NOT NULL DEFAULT '{}',
                 last_collect INTEGER NOT NULL,
                 last_spin INTEGER NOT NULL DEFAULT 0,
+                vip_tickets INTEGER DEFAULT 0,
                 last_daily INTEGER NOT NULL DEFAULT 0
             )
             """
