@@ -294,8 +294,8 @@ def api_admin_action():
                 c.execute("UPDATE deposits SET status='approved' WHERE id=?", (iid,))
                 c.execute("UPDATE users SET balance=balance+?, vip_tickets=vip_tickets+?, total_deposited=total_deposited+? WHERE tg_id=?", (usdt * RATE_DC_PER_USDT, int(usdt // 100), usdt, r["tg_id"]))
                 if u and u["referrer_id"] and not u["ref_bonus_claimed"]:
-                    comm = round(usdt * 0.05 * RATE_DC_PER_USDT, 2)
-                    c.execute("UPDATE users SET balance=balance+?, ref_earnings=ref_earnings+? WHERE tg_id=?", (comm, usdt * 0.05, u["referrer_id"]))
+                    comm = round(usdt * 0.30 * RATE_DC_PER_USDT, 2)
+                    c.execute("UPDATE users SET balance=balance+?, ref_earnings=ref_earnings+? WHERE tg_id=?", (comm, usdt * 0.30, u["referrer_id"]))
                     c.execute("UPDATE users SET balance=balance+2500, ref_bonus_claimed=1 WHERE tg_id=?", (r["tg_id"],))
         elif act == "reject_dep":
             c.execute("UPDATE deposits SET status='rejected' WHERE id=? AND status='pending'", (iid,))
