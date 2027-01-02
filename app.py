@@ -13,6 +13,11 @@ BOT_USERNAME = os.environ.get("BOT_USERNAME", "DracoMintbot").strip().lstrip("@"
 WEB_APP_URL = "https://umutd704.github.io/dracomint-game2/"
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 DB_PATH = os.environ.get("DB_PATH", "dracomint.db")
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+IS_PG = DATABASE_URL.startswith("postgres")
+if IS_PG:
+    import psycopg2
+    from psycopg2.extras import DictCursor
 DEPOSIT_TRC20 = os.environ.get("DEPOSIT_TRC20", "TN6kwoyrf3KD8HRUP6ikZA92eSXpa4CpFR").strip()
 
 ADMIN_TG_IDS = {int(x.strip()) for x in os.environ.get("ADMIN_TG_IDS", "").split(",") if x.strip().isdigit()}
