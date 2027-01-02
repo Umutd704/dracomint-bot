@@ -291,8 +291,11 @@ def build_state(tid):
         ref_cnt = c.execute("SELECT COUNT(*) FROM users WHERE referrer_id=?", (tid,)).fetchone()[0]
         wds = c.execute("SELECT id,dc_amount,usdt_amount,trc20_address,status FROM withdrawals WHERE tg_id=? ORDER BY id DESC LIMIT 10", (tid,)).fetchall()
         deps = c.execute("SELECT id,usdt_amount,txid,status FROM deposits WHERE tg_id=? ORDER BY id DESC LIMIT 10", (tid,)).fetchall()
-        lb = c.execute("SELECT username,tg_id,monthly_earned,total_deposited FROM users WHERE month_key=? ORDER BY monthly_earned DESC LIMIT 15", (mk,)).fetchall()
-        arena_lb = c.execute("SELECT username, tg_id, arena_pts FROM users WHERE arena_pts > 0 ORDER BY arena_pts DESC LIMIT 10").fetchall()
+        staff_ids = ADMIN_TG_IDS | SUPPORT_TG_IDS
+        lb_raw = c.execute("SELECT username,tg_id,monthly_earned,total_deposited FROM users WHERE month_key=? ORDER BY monthly_earned DESC LIMIT 30", (mk,)).fetchall()
+        lb = [x for x in lb_raw if int(x["tg_id"]) not in staff_ids][:15]
+        arena_raw = c.execute("SELECT username, tg_id, arena_pts FROM users WHERE arena_pts > 0 ORDER BY arena_pts DESC LIMIT 25").fetchall()
+        arena_lb = [x for x in arena_raw if int(x["tg_id"]) not in staff_ids][:10]
     vip_lv, vip_boost = get_vip_info(tot_dep)
     q = json.loads(r["quests_json"] or "{}"); dkey, wkey = cur_day(), cur_week()
     quests = [
