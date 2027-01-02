@@ -64,16 +64,28 @@ STREAK_REWARDS = [100, 200, 350, 500, 750, 1000, 2000]
 
 class DBWrap:
     def __init__(self):
-        if IS_PG:
-            self.conn = psycopg2.connect(DATABASE_URL)
-        else:
-            self.conn = sqlite3.connect(DB_PATH)
-            self.conn.row_factory = sqlite3.Row
+        self.in_req = False
+        try:
+            self.conn = getattr(g, "_db_conn", None)
+            self.in_req = True
+        except RuntimeError:
+            self.conn = None
+        if self.conn is None or getattr(self.conn, "closed", 0):
+            if IS_PG:
+                self.conn = psycopg2.connect(DATABASE_URL)
+            else:
+                self.conn = sqlite3.connect(DB_PATH)
+                self.conn.row_factory = sqlite3.Row
+            if self.in_req:
+                g._db_conn = self.conn
+
     def __enter__(self): return self
     def __exit__(self, exc_type, exc, tb):
         if exc_type: self.conn.rollback()
         else: self.conn.commit()
-        self.conn.close()
+        if not self.in_req:
+            self.conn.close()
+
     def execute(self, sql, params=()):
         if IS_PG:
             sql = sql.replace("?", "%s")
@@ -83,6 +95,13 @@ class DBWrap:
             cur.execute(sql, params)
             return cur
         return self.conn.execute(sql, params)
+
+@app.teardown_appcontext
+def close_req_db(exc=None):
+    conn = g.pop("_db_conn", None)
+    if conn is not None and not getattr(conn, "closed", 0):
+        conn.close()
+
 
 def get_db(): return DBWrap()
 def cur_month(): return datetime.utcnow().strftime("%Y-%m")
