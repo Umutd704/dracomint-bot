@@ -622,14 +622,16 @@ def api_admin_action():
     if role not in ("owner", "support"): return jsonify({"error": "forbidden"}), 403
     d = request.get_json(silent=True) or {}; act = d.get("action", ""); iid = int(d.get("id") or 0)
     with get_db() as c:
-        if act == "compensate":
+                if act == "compensate":
             target = int(d.get("target_id") or 0); dc = float(d.get("dc") or 0); reason = str(d.get("reason") or "").strip()
-            if not target or dc <= 0 or len(reason) < 4: return jsonify({"error": "reason_and_amount_required"}), 400
+            if not target or dc == 0 or len(reason) < 4: return jsonify({"error": "reason_and_amount_required"}), 400
+            if dc < 0 and role != "owner": return jsonify({"error": "owner_only"}), 403
             if role == "support":
                 used = c.execute("SELECT COALESCE(SUM(amount),0) FROM admin_logs WHERE admin_id=? AND action='compensate' AND created_at>=?", (tid, int(time.time()) - 86400)).fetchone()[0]
                 if float(used) + dc > SUPPORT_DAILY_CAP: return jsonify({"error": "support_daily_limit_exceeded"}), 403
-            c.execute("UPDATE users SET balance=balance+? WHERE tg_id=?", (dc, target))
-            log_econ(c, "mint", dc); log_admin(c, tid, role, "compensate", target, dc, reason)
+            c.execute("UPDATE users SET balance=CASE WHEN balance+? < 0 THEN 0 ELSE balance+? END WHERE tg_id=?", (dc, dc, target))
+            if dc > 0: log_econ(c, "mint", dc)
+            log_admin(c, tid, role, "compensate", target, dc, reason)
             return jsonify({"ok": True})
         if role != "owner": return jsonify({"error": "owner_only"}), 403
         if act == "approve_dep":
