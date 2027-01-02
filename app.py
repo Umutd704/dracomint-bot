@@ -2,7 +2,7 @@ import hashlib, hmac, json, os, re, secrets, sqlite3, time
 from datetime import datetime
 from urllib.parse import parse_qsl
 import requests
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 from flask_cors import CORS
 
 app = Flask(__name__)
