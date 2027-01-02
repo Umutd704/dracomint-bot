@@ -18,14 +18,13 @@ IS_PG = DATABASE_URL.startswith("postgres")
 if IS_PG:
     import psycopg2
     from psycopg2.extras import DictCursor
-DEPOSIT_TRC20 = os.environ.get("DEPOSIT_TRC20", "TN6kwoyrf3KD8HRUP6ikZA92eSXpa4CpFR").strip()
 
+DEPOSIT_TRC20 = os.environ.get("DEPOSIT_TRC20", "TN6kwoyrf3KD8HRUP6ikZA92eSXpa4CpFR").strip()
 ADMIN_TG_IDS = {int(x.strip()) for x in os.environ.get("ADMIN_TG_IDS", "").split(",") if x.strip().isdigit()}
 SUPPORT_TG_IDS = {int(x.strip()) for x in os.environ.get("SUPPORT_TG_IDS", "").split(",") if x.strip().isdigit()}
 SUPPORT_DAILY_CAP = 50000.0
 RATE_DC_PER_USDT, MIN_DEPOSIT_USDT, MIN_WITHDRAW_DC = 1000.0, 10.0, 1000.0
-EGG_COST_DC = 15000.0
-MAX_DRAGON_LEVEL = 5
+EGG_COST_DC, MAX_DRAGON_LEVEL = 15000.0, 5
 TRC20_REGEX = re.compile(r"^T[1-9A-HJ-NP-Za-km-z]{33}$")
 
 DRAGONS = {
@@ -36,10 +35,7 @@ DRAGONS = {
     "legendary": {"name": "Altın Solaris", "cost": 500000.0, "rate": 465.0, "power": 1600},
     "celestial": {"name": "Kozmik Leviathan", "cost": 1000000.0, "rate": 930.0, "power": 3500},
 }
-EGG_POOL = [
-    ("common", 550), ("rare", 320), ("epic", 95),
-    ("mythic", 25), ("legendary", 8), ("celestial", 2),
-]
+EGG_POOL = [("common", 550), ("rare", 320), ("epic", 95), ("mythic", 25), ("legendary", 8), ("celestial", 2)]
 VIP_LEVELS = [
     {"lv": 1, "min_dep": 10, "boost": 2, "dc": 1000, "vip": 0, "dragon": None},
     {"lv": 2, "min_dep": 25, "boost": 4, "dc": 2000, "vip": 0, "dragon": None},
@@ -66,43 +62,63 @@ VIP_SLICES = [
 ]
 STREAK_REWARDS = [100, 200, 350, 500, 750, 1000, 2000]
 
-def get_db():
-    c = sqlite3.connect(DB_PATH)
-    c.row_factory = sqlite3.Row
-    return c
+class DBWrap:
+    def __init__(self):
+        if IS_PG:
+            self.conn = psycopg2.connect(DATABASE_URL)
+        else:
+            self.conn = sqlite3.connect(DB_PATH)
+            self.conn.row_factory = sqlite3.Row
+    def __enter__(self): return self
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type: self.conn.rollback()
+        else: self.conn.commit()
+        self.conn.close()
+    def execute(self, sql, params=()):
+        if IS_PG:
+            sql = sql.replace("?", "%s")
+            sql = sql.replace("INSERT OR IGNORE INTO settings(k,v) VALUES(%s,%s)", "INSERT INTO settings(k,v) VALUES(%s,%s) ON CONFLICT (k) DO NOTHING")
+            sql = sql.replace("INSERT OR REPLACE INTO settings(k,v) VALUES(%s,%s)", "INSERT INTO settings(k,v) VALUES(%s,%s) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v")
+            cur = self.conn.cursor(cursor_factory=DictCursor)
+            cur.execute(sql, params)
+            return cur
+        return self.conn.execute(sql, params)
 
+def get_db(): return DBWrap()
 def cur_month(): return datetime.utcnow().strftime("%Y-%m")
 def cur_day(): return datetime.utcnow().strftime("%Y-%m-%d")
 def cur_week(): return datetime.utcnow().strftime("%Y-W%W")
 
 def init_db():
+    pk = "SERIAL PRIMARY KEY" if IS_PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    uid_t = "BIGINT" if IS_PG else "INTEGER"
     with get_db() as c:
-        c.execute("""CREATE TABLE IF NOT EXISTS users(
-            tg_id INTEGER PRIMARY KEY, username TEXT, balance REAL NOT NULL DEFAULT 5000,
-            owned_json TEXT NOT NULL DEFAULT '{}', levels_json TEXT NOT NULL DEFAULT '{}',
+        c.execute(f"""CREATE TABLE IF NOT EXISTS users(
+            tg_id {uid_t} PRIMARY KEY, username TEXT, balance REAL NOT NULL DEFAULT 5000,
+            owned_json TEXT NOT NULL DEFAULT '{{}}', levels_json TEXT NOT NULL DEFAULT '{{}}',
             last_collect INTEGER NOT NULL, last_spin INTEGER NOT NULL DEFAULT 0,
             last_boss INTEGER NOT NULL DEFAULT 0, vip_tickets INTEGER NOT NULL DEFAULT 0,
-            total_deposited REAL NOT NULL DEFAULT 0, referrer_id INTEGER DEFAULT NULL,
+            total_deposited REAL NOT NULL DEFAULT 0, referrer_id {uid_t} DEFAULT NULL,
             ref_bonus_claimed INTEGER NOT NULL DEFAULT 0, ref_earnings REAL NOT NULL DEFAULT 0,
             streak_day INTEGER NOT NULL DEFAULT 0, last_streak INTEGER NOT NULL DEFAULT 0,
             weekly_claimed INTEGER NOT NULL DEFAULT 0, frozen INTEGER NOT NULL DEFAULT 0,
             vip_claimed_json TEXT NOT NULL DEFAULT '[]', last_ip TEXT DEFAULT '',
             created_at INTEGER NOT NULL DEFAULT 0, last_active INTEGER NOT NULL DEFAULT 0,
             monthly_earned REAL NOT NULL DEFAULT 0, month_key TEXT DEFAULT '',
-            quests_json TEXT NOT NULL DEFAULT '{}')""")
-        c.execute("""CREATE TABLE IF NOT EXISTS withdrawals(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id INTEGER NOT NULL, dc_amount REAL NOT NULL,
+            quests_json TEXT NOT NULL DEFAULT '{{}}')""")
+        c.execute(f"""CREATE TABLE IF NOT EXISTS withdrawals(
+            id {pk}, tg_id {uid_t} NOT NULL, dc_amount REAL NOT NULL,
             usdt_amount REAL NOT NULL, trc20_address TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
             created_at INTEGER NOT NULL)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS deposits(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id INTEGER NOT NULL, usdt_amount REAL NOT NULL,
+        c.execute(f"""CREATE TABLE IF NOT EXISTS deposits(
+            id {pk}, tg_id {uid_t} NOT NULL, usdt_amount REAL NOT NULL,
             txid TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL)""")
         c.execute("""CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS econ_logs(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, amount REAL NOT NULL, created_at INTEGER NOT NULL)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS admin_logs(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER NOT NULL, role TEXT NOT NULL,
-            action TEXT NOT NULL, target_id INTEGER DEFAULT 0, amount REAL DEFAULT 0,
+        c.execute(f"""CREATE TABLE IF NOT EXISTS econ_logs(
+            id {pk}, kind TEXT NOT NULL, amount REAL NOT NULL, created_at INTEGER NOT NULL)""")
+        c.execute(f"""CREATE TABLE IF NOT EXISTS admin_logs(
+            id {pk}, admin_id {uid_t} NOT NULL, role TEXT NOT NULL,
+            action TEXT NOT NULL, target_id {uid_t} DEFAULT 0, amount REAL DEFAULT 0,
             reason TEXT DEFAULT '', created_at INTEGER NOT NULL)""")
         defaults = {
             "festival_mult": "1.15", "festival_active": "1", "bonus_active": "1",
@@ -113,17 +129,6 @@ def init_db():
         }
         for k, v in defaults.items():
             c.execute("INSERT OR IGNORE INTO settings(k,v) VALUES(?,?)", (k, v))
-        for col in [
-            "ALTER TABLE users ADD COLUMN levels_json TEXT NOT NULL DEFAULT '{}'",
-            "ALTER TABLE users ADD COLUMN last_boss INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN last_active INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN monthly_earned REAL NOT NULL DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN month_key TEXT DEFAULT ''",
-            "ALTER TABLE users ADD COLUMN quests_json TEXT NOT NULL DEFAULT '{}'",
-        ]:
-            try: c.execute(col)
-            except Exception: pass
 def send_msg(chat_id, text, kb=None):
     if not BOT_TOKEN: return
     p = {"chat_id": chat_id, "text": text}
@@ -434,8 +439,10 @@ def api_deposit():
     d = request.get_json(silent=True) or {}; usdt = float(d.get("usdt_amount") or 0); txid = str(d.get("txid") or "").strip()
     if usdt < MIN_DEPOSIT_USDT or len(txid) < 10: return jsonify({"error": "invalid_deposit"}), 400
     with get_db() as c:
-        cur = c.execute("INSERT INTO deposits(tg_id,usdt_amount,txid,status,created_at) VALUES(?,?,?,'pending',?)", (tid, usdt, txid, int(time.time())))
-    notify_admins(f"Yeni Yatırım #{cur.lastrowid} | {tid} | {usdt} USDT | {txid}")
+        sql = "INSERT INTO deposits(tg_id,usdt_amount,txid,status,created_at) VALUES(?,?,?,'pending',?)" + (" RETURNING id" if IS_PG else "")
+        cur = c.execute(sql, (tid, usdt, txid, int(time.time())))
+        dep_id = cur.fetchone()[0] if IS_PG else cur.lastrowid
+    notify_admins(f"Yeni Yatırım #{dep_id} | {tid} | {usdt} USDT | {txid}")
     return jsonify(build_state(tid))
 
 @app.route("/api/withdraw", methods=["POST"])
@@ -449,9 +456,11 @@ def api_withdraw():
         r = c.execute("SELECT balance,frozen FROM users WHERE tg_id=?", (tid,)).fetchone()
         if r["frozen"] or float(r["balance"]) < dc: return jsonify({"error": "insufficient_balance"}), 400
         c.execute("UPDATE users SET balance=balance-? WHERE tg_id=?", (dc, tid))
-        cur = c.execute("INSERT INTO withdrawals(tg_id,dc_amount,usdt_amount,trc20_address,status,created_at) VALUES(?,?,?,?,'pending',?)", (tid, dc, usdt, addr, int(time.time())))
+        sql = "INSERT INTO withdrawals(tg_id,dc_amount,usdt_amount,trc20_address,status,created_at) VALUES(?,?,?,?,'pending',?)" + (" RETURNING id" if IS_PG else "")
+        cur = c.execute(sql, (tid, dc, usdt, addr, int(time.time())))
+        wd_id = cur.fetchone()[0] if IS_PG else cur.lastrowid
         log_econ(c, "spend", dc)
-    notify_admins(f"Yeni Çekim #{cur.lastrowid} | {tid} | {usdt} USDT | {addr}")
+    notify_admins(f"Yeni Çekim #{wd_id} | {tid} | {usdt} USDT | {addr}")
     return jsonify(build_state(tid))
 @app.route("/api/admin/overview")
 def api_admin_overview():
