@@ -258,6 +258,7 @@ def auth_user():
 
 def build_state(tid):
     cfg = get_settings(); mk = cur_month(); now = int(time.time())
+    staff_ids = ADMIN_TG_IDS | SUPPORT_TG_IDS
     with get_db() as c:
         r = c.execute("SELECT * FROM users WHERE tg_id=?", (tid,)).fetchone()
         owned = json.loads(r["owned_json"] or "{}")
@@ -291,7 +292,6 @@ def build_state(tid):
         ref_cnt = c.execute("SELECT COUNT(*) FROM users WHERE referrer_id=?", (tid,)).fetchone()[0]
         wds = c.execute("SELECT id,dc_amount,usdt_amount,trc20_address,status FROM withdrawals WHERE tg_id=? ORDER BY id DESC LIMIT 10", (tid,)).fetchall()
         deps = c.execute("SELECT id,usdt_amount,txid,status FROM deposits WHERE tg_id=? ORDER BY id DESC LIMIT 10", (tid,)).fetchall()
-        staff_ids = ADMIN_TG_IDS | SUPPORT_TG_IDS
         lb_raw = c.execute("SELECT username,tg_id,monthly_earned,total_deposited FROM users WHERE month_key=? ORDER BY monthly_earned DESC LIMIT 30", (mk,)).fetchall()
         lb = [x for x in lb_raw if int(x["tg_id"]) not in staff_ids][:15]
         arena_raw = c.execute("SELECT username, tg_id, arena_pts FROM users WHERE arena_pts > 0 ORDER BY arena_pts DESC LIMIT 25").fetchall()
@@ -622,7 +622,7 @@ def api_admin_action():
     if role not in ("owner", "support"): return jsonify({"error": "forbidden"}), 403
     d = request.get_json(silent=True) or {}; act = d.get("action", ""); iid = int(d.get("id") or 0)
     with get_db() as c:
-                if act == "compensate":
+        if act == "compensate":
             target = int(d.get("target_id") or 0); dc = float(d.get("dc") or 0); reason = str(d.get("reason") or "").strip()
             if not target or dc == 0 or len(reason) < 4: return jsonify({"error": "reason_and_amount_required"}), 400
             if dc < 0 and role != "owner": return jsonify({"error": "owner_only"}), 403
@@ -661,6 +661,12 @@ def api_admin_action():
             t = int(d.get("target_id") or 0)
             c.execute("UPDATE users SET frozen=CASE WHEN frozen=1 THEN 0 ELSE 1 END WHERE tg_id=?", (t,))
             log_admin(c, tid, role, "toggle_freeze", t, 0, "freeze_toggle")
+        elif act == "reset_user":
+            t = int(d.get("target_id") or 0)
+            c.execute("""UPDATE users SET balance=5000, owned_json='{}', levels_json='{}',
+                vip_tickets=0, total_deposited=0, vip_claimed_json='[]', monthly_earned=0,
+                arena_pts=0, clan_id=0, last_collect=? WHERE tg_id=?""", (int(time.time()), t))
+            log_admin(c, tid, role, "reset_user", t, 0, "account_reset")
         elif act == "settings":
             for k in ("festival_mult", "season_start", "season_end", "announcement", "daily_wheel_dc", "q_daily_claim", "q_daily_spin", "q_weekly_buy"):
                 if k in d: c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)", (k, str(d[k])))
