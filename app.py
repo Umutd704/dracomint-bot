@@ -10,6 +10,7 @@ CORS(app, resources={r"/api/*": {"origins": "https://umutd704.github.io"}})
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "DracoMintbot").strip().lstrip("@")
+CHANNEL_USERNAME = os.environ.get("CHANNEL_USERNAME", "@DracoMintTurkiye").strip()
 WEB_APP_URL = "https://umutd704.github.io/dracomint-game2/"
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 DB_PATH = os.environ.get("DB_PATH", "dracomint.db")
@@ -23,7 +24,7 @@ DEPOSIT_TRC20 = os.environ.get("DEPOSIT_TRC20", "TN6kwoyrf3KD8HRUP6ikZA92eSXpa4C
 ADMIN_TG_IDS = {int(x.strip()) for x in os.environ.get("ADMIN_TG_IDS", "").split(",") if x.strip().isdigit()}
 SUPPORT_TG_IDS = {int(x.strip()) for x in os.environ.get("SUPPORT_TG_IDS", "").split(",") if x.strip().isdigit()}
 SUPPORT_DAILY_CAP = 50000.0
-RATE_DC_PER_USDT, MIN_DEPOSIT_USDT, MIN_WITHDRAW_DC = 1000.0, 10.0, 1000.0
+RATE_DC_PER_USDT, MIN_DEPOSIT_USDT, MIN_WITHDRAW_DC = 1000.0, 10.0, 25000.0
 EGG_COST_DC, MAX_DRAGON_LEVEL = 15000.0, 5
 TRC20_REGEX = re.compile(r"^T[1-9A-HJ-NP-Za-km-z]{33}$")
 
@@ -125,7 +126,9 @@ def init_db():
             monthly_earned REAL NOT NULL DEFAULT 0, month_key TEXT DEFAULT '',
             quests_json TEXT NOT NULL DEFAULT '{{}}',
             clan_id INTEGER NOT NULL DEFAULT 0, arena_pts INTEGER NOT NULL DEFAULT 0,
-            pvp_day TEXT DEFAULT '', pvp_used INTEGER NOT NULL DEFAULT 0)""")
+            pvp_day TEXT DEFAULT '', pvp_used INTEGER NOT NULL DEFAULT 0,
+            farm_level INTEGER NOT NULL DEFAULT 1, chests_pending INTEGER NOT NULL DEFAULT 0,
+            avatar_data TEXT DEFAULT '', tg_task_claimed INTEGER NOT NULL DEFAULT 0)""")
         c.execute(f"""CREATE TABLE IF NOT EXISTS clans(
             id {pk}, name TEXT UNIQUE NOT NULL, leader_id {uid_t} NOT NULL, created_at INTEGER NOT NULL)""")
         c.execute(f"""CREATE TABLE IF NOT EXISTS withdrawals(
@@ -156,6 +159,10 @@ def init_db():
         "ALTER TABLE users ADD COLUMN arena_pts INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE users ADD COLUMN pvp_day TEXT DEFAULT ''",
         "ALTER TABLE users ADD COLUMN pvp_used INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN farm_level INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE users ADD COLUMN chests_pending INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN avatar_data TEXT DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN tg_task_claimed INTEGER NOT NULL DEFAULT 0",
     ]:
         try:
             with get_db() as c: c.execute(col)
@@ -297,6 +304,7 @@ def build_state(tid):
         arena_raw = c.execute("SELECT username, tg_id, arena_pts FROM users WHERE arena_pts > 0 ORDER BY arena_pts DESC LIMIT 25").fetchall()
         arena_lb = [x for x in arena_raw if int(x["tg_id"]) not in staff_ids][:10]
     vip_lv, vip_boost = get_vip_info(tot_dep)
+    fl = max(1, int(r["farm_level"] or 1))
     q = json.loads(r["quests_json"] or "{}"); dkey, wkey = cur_day(), cur_week()
     quests = [
         {"id": "d_claim", "type": "Günlük", "title": "Çiftlikten üretim kazan", "reward": cfg["q_daily_claim"], "done": q.get("d_claim_done") == dkey, "claimed": q.get("d_claim_clm") == dkey},
@@ -307,6 +315,9 @@ def build_state(tid):
         "tg_id": tid, "username": r["username"] or f"Oyuncu_{tid}", "role": get_role(tid),
         "balance": round(float(r["balance"]), 2), "hourly": hourly, "boost_pct": pct, "auto_gain": auto_gain,
         "total_power": total_power, "owned": owned, "levels": levels, "egg_cost": EGG_COST_DC,
+        "farm_level": fl, "farm_cap": fl * 5, "expand_cost": fl * 15000,
+        "chests_pending": int(r["chests_pending"] or 0), "avatar_data": r["avatar_data"] or "",
+        "tg_task_claimed": bool(r["tg_task_claimed"]), "channel_username": CHANNEL_USERNAME,
         "last_collect": int(r["last_collect"]), "last_spin": int(r["last_spin"]), "last_boss": int(r["last_boss"] or 0),
         "vip_tickets": int(r["vip_tickets"] or 0), "total_deposited": round(tot_dep, 2),
         "vip_level": vip_lv, "vip_boost": vip_boost, "vip_claimed": json.loads(r["vip_claimed_json"] or "[]"),
@@ -339,13 +350,73 @@ def api_buy():
     if did not in DRAGONS: return jsonify({"error": "invalid_dragon"}), 400
     cost = DRAGONS[did]["cost"]
     with get_db() as c:
-        r = c.execute("SELECT balance,owned_json,quests_json,frozen FROM users WHERE tg_id=?", (tid,)).fetchone()
+        r = c.execute("SELECT balance,owned_json,quests_json,frozen,farm_level FROM users WHERE tg_id=?", (tid,)).fetchone()
         if r["frozen"]: return jsonify({"error": "frozen"}), 403
         if float(r["balance"]) < cost: return jsonify({"error": "insufficient_balance"}), 400
-        owned = json.loads(r["owned_json"] or "{}"); owned[did] = int(owned.get(did, 0)) + 1
+        owned = json.loads(r["owned_json"] or "{}")
+        if sum(int(v) for v in owned.values()) >= max(1, int(r["farm_level"] or 1)) * 5:
+            return jsonify({"error": "Çiftlik dolu! Önce çiftliğini büyüt."}), 400
+        owned[did] = int(owned.get(did, 0)) + 1
         q = json.loads(r["quests_json"] or "{}"); q["w_buy_done"] = cur_week()
         c.execute("UPDATE users SET balance=balance-?, owned_json=?, quests_json=? WHERE tg_id=?", (cost, json.dumps(owned), json.dumps(q), tid))
         log_econ(c, "spend", cost)
+    return jsonify(build_state(tid))
+
+@app.route("/api/expand_farm", methods=["POST"])
+def api_expand_farm():
+    tid = auth_user()
+    if not tid: return jsonify({"error": "unauthorized"}), 401
+    with get_db() as c:
+        r = c.execute("SELECT balance,farm_level,frozen FROM users WHERE tg_id=?", (tid,)).fetchone()
+        if r["frozen"]: return jsonify({"error": "frozen"}), 403
+        fl = max(1, int(r["farm_level"] or 1))
+        cost = fl * 15000
+        if float(r["balance"]) < cost: return jsonify({"error": "insufficient_balance"}), 400
+        c.execute("UPDATE users SET balance=balance-?, farm_level=? WHERE tg_id=?", (cost, fl + 1, tid))
+        log_econ(c, "spend", cost)
+    return jsonify(build_state(tid))
+
+@app.route("/api/open_chest", methods=["POST"])
+def api_open_chest():
+    tid = auth_user()
+    if not tid: return jsonify({"error": "unauthorized"}), 401
+    with get_db() as c:
+        r = c.execute("SELECT chests_pending,owned_json,frozen FROM users WHERE tg_id=?", (tid,)).fetchone()
+        if r["frozen"] or int(r["chests_pending"] or 0) < 1: return jsonify({"error": "Sandık yok"}), 400
+        owned = json.loads(r["owned_json"] or "{}")
+        owned["common"] = int(owned.get("common", 0)) + 1
+        c.execute("UPDATE users SET balance=balance+10000, chests_pending=chests_pending-1, owned_json=? WHERE tg_id=?", (json.dumps(owned), tid))
+        log_econ(c, "mint", 10000); add_monthly_gain(c, tid, 10000)
+    st = build_state(tid); st["chest_opened"] = True; return jsonify(st)
+
+@app.route("/api/set_avatar", methods=["POST"])
+def api_set_avatar():
+    tid = auth_user()
+    if not tid: return jsonify({"error": "unauthorized"}), 401
+    av = str((request.get_json(silent=True) or {}).get("avatar") or "").strip()
+    if len(av) > 65000: return jsonify({"error": "Görsel çok büyük"}), 400
+    with get_db() as c:
+        c.execute("UPDATE users SET avatar_data=? WHERE tg_id=?", (av, tid))
+    return jsonify(build_state(tid))
+
+@app.route("/api/verify_channel", methods=["POST"])
+def api_verify_channel():
+    tid = auth_user()
+    if not tid: return jsonify({"error": "unauthorized"}), 401
+    with get_db() as c:
+        r = c.execute("SELECT tg_task_claimed,frozen FROM users WHERE tg_id=?", (tid,)).fetchone()
+        if r["frozen"]: return jsonify({"error": "frozen"}), 403
+        if int(r["tg_task_claimed"] or 0) == 1: return jsonify({"error": "Ödül zaten alındı"}), 400
+    try:
+        resp = requests.get(f"{TELEGRAM_API}/getChatMember", params={"chat_id": CHANNEL_USERNAME, "user_id": tid}, timeout=8).json()
+        status = (resp.get("result") or {}).get("status", "")
+        if status not in ("member", "administrator", "creator"):
+            return jsonify({"error": f"Önce {CHANNEL_USERNAME} kanalına katılmalısın!"}), 400
+    except Exception:
+        return jsonify({"error": "Kanal doğrulanamadı, biraz sonra tekrar dene."}), 400
+    with get_db() as c:
+        c.execute("UPDATE users SET balance=balance+2500, tg_task_claimed=1 WHERE tg_id=?", (tid,))
+        log_econ(c, "mint", 2500); add_monthly_gain(c, tid, 2500)
     return jsonify(build_state(tid))
 
 @app.route("/api/upgrade", methods=["POST"])
@@ -374,14 +445,17 @@ def api_hatch_egg():
     tid = auth_user()
     if not tid: return jsonify({"error": "unauthorized"}), 401
     with get_db() as c:
-        r = c.execute("SELECT balance,owned_json,quests_json,frozen FROM users WHERE tg_id=?", (tid,)).fetchone()
+        r = c.execute("SELECT balance,owned_json,quests_json,frozen,farm_level FROM users WHERE tg_id=?", (tid,)).fetchone()
         if r["frozen"]: return jsonify({"error": "frozen"}), 403
         if float(r["balance"]) < EGG_COST_DC: return jsonify({"error": "insufficient_balance"}), 400
+        owned = json.loads(r["owned_json"] or "{}")
+        if sum(int(v) for v in owned.values()) >= max(1, int(r["farm_level"] or 1)) * 5:
+            return jsonify({"error": "Çiftlik dolu! Önce çiftliğini büyüt."}), 400
         roll = secrets.randbelow(sum(w for _, w in EGG_POOL)); acc, won_id = 0, "common"
         for k, w in EGG_POOL:
             acc += w
             if roll < acc: won_id = k; break
-        owned = json.loads(r["owned_json"] or "{}"); owned[won_id] = int(owned.get(won_id, 0)) + 1
+        owned[won_id] = int(owned.get(won_id, 0)) + 1
         q = json.loads(r["quests_json"] or "{}"); q["w_buy_done"] = cur_week()
         c.execute("UPDATE users SET balance=balance-?, owned_json=?, quests_json=? WHERE tg_id=?", (EGG_COST_DC, json.dumps(owned), json.dumps(q), tid))
         log_econ(c, "spend", EGG_COST_DC)
@@ -579,7 +653,7 @@ def api_withdraw():
     tid = auth_user()
     if not tid: return jsonify({"error": "unauthorized"}), 401
     d = request.get_json(silent=True) or {}; dc = float(d.get("dc_amount") or 0); addr = str(d.get("trc20_address") or "").strip()
-    if dc < MIN_WITHDRAW_DC or not TRC20_REGEX.match(addr): return jsonify({"error": "invalid_withdraw"}), 400
+    if dc < MIN_WITHDRAW_DC or not TRC20_REGEX.match(addr): return jsonify({"error": "Min 25.000 DC (25 USDT) ve geçerli TRC20 gerekli"}), 400
     usdt = round(dc / RATE_DC_PER_USDT, 2)
     with get_db() as c:
         r = c.execute("SELECT balance,frozen FROM users WHERE tg_id=?", (tid,)).fetchone()
@@ -634,7 +708,12 @@ def api_admin_action():
             log_admin(c, tid, role, "compensate", target, dc, reason)
             return jsonify({"ok": True})
         if role != "owner": return jsonify({"error": "owner_only"}), 403
-        if act == "approve_dep":
+        if act == "send_chest":
+            t = int(d.get("target_id") or 0)
+            if not t: return jsonify({"error": "target_required"}), 400
+            c.execute("UPDATE users SET chests_pending=chests_pending+1 WHERE tg_id=?", (t,))
+            log_admin(c, tid, role, "send_chest", t, 1, "draco_chest")
+        elif act == "approve_dep":
             r = c.execute("SELECT tg_id,usdt_amount FROM deposits WHERE id=? AND status='pending'", (iid,)).fetchone()
             if r:
                 usdt = float(r["usdt_amount"]); u = c.execute("SELECT referrer_id,ref_bonus_claimed FROM users WHERE tg_id=?", (r["tg_id"],)).fetchone()
@@ -665,7 +744,7 @@ def api_admin_action():
             t = int(d.get("target_id") or 0)
             c.execute("""UPDATE users SET balance=5000, owned_json='{}', levels_json='{}',
                 vip_tickets=0, total_deposited=0, vip_claimed_json='[]', monthly_earned=0,
-                arena_pts=0, clan_id=0, last_collect=? WHERE tg_id=?""", (int(time.time()), t))
+                arena_pts=0, clan_id=0, farm_level=1, chests_pending=0, tg_task_claimed=0, last_collect=? WHERE tg_id=?""", (int(time.time()), t))
             log_admin(c, tid, role, "reset_user", t, 0, "account_reset")
         elif act == "settings":
             for k in ("festival_mult", "season_start", "season_end", "announcement", "daily_wheel_dc", "q_daily_claim", "q_daily_spin", "q_weekly_buy"):
