@@ -26,6 +26,21 @@ DRAGONS = {
     "epic": {"cost": 100000.0, "rate": 69.44},
     "legendary": {"cost": 500000.0, "rate": 347.22},
 }
+VIP_LEVELS = [
+    {"lv": 1, "min_dep": 10, "boost": 2, "dc": 1000, "vip": 0, "dragon": None, "name": "Bronz Çırak"},
+    {"lv": 2, "min_dep": 25, "boost": 4, "dc": 2000, "vip": 0, "dragon": None, "name": "Gümüş Muhafız"},
+    {"lv": 3, "min_dep": 50, "boost": 6, "dc": 3500, "vip": 1, "dragon": None, "name": "Altın Avcı"},
+    {"lv": 4, "min_dep": 100, "boost": 8, "dc": 5000, "vip": 1, "dragon": None, "name": "Zümrüt Şövalye"},
+    {"lv": 5, "min_dep": 200, "boost": 10, "dc": 8000, "vip": 2, "dragon": None, "name": "Safir Komutan"},
+    {"lv": 6, "min_dep": 350, "boost": 13, "dc": 12000, "vip": 2, "dragon": "rare", "name": "Yakut Lordu"},
+    {"lv": 7, "min_dep": 500, "boost": 16, "dc": 18000, "vip": 3, "dragon": None, "name": "Ametist Baron"},
+    {"lv": 8, "min_dep": 750, "boost": 19, "dc": 25000, "vip": 3, "dragon": None, "name": "Obsidyen Dük"},
+    {"lv": 9, "min_dep": 1000, "boost": 22, "dc": 35000, "vip": 4, "dragon": "epic", "name": "Güneş Prensi"},
+    {"lv": 10, "min_dep": 1500, "boost": 26, "dc": 50000, "vip": 5, "dragon": None, "name": "Kozmik Kral"},
+    {"lv": 11, "min_dep": 2500, "boost": 30, "dc": 75000, "vip": 6, "dragon": None, "name": "Efsanevi İmparator"},
+    {"lv": 12, "min_dep": 4000, "boost": 35, "dc": 120000, "vip": 8, "dragon": "legendary", "name": "Ejderha Tanrısı"},
+    {"lv": 13, "min_dep": 6000, "boost": 42, "dc": 200000, "vip": 12, "dragon": "legendary", "name": "Kadim Hükümdar"},
+]
 DAILY_SLICES = [
     {"label": "Boş", "dc": 0}, {"label": "+25 DC", "dc": 25}, {"label": "+50 DC", "dc": 50},
     {"label": "+100 DC", "dc": 100}, {"label": "+200 DC", "dc": 200}, {"label": "+500 DC", "dc": 500},
@@ -55,7 +70,8 @@ def init_db():
             total_deposited REAL NOT NULL DEFAULT 0, referrer_id INTEGER DEFAULT NULL,
             ref_bonus_claimed INTEGER NOT NULL DEFAULT 0, ref_earnings REAL NOT NULL DEFAULT 0,
             streak_day INTEGER NOT NULL DEFAULT 0, last_streak INTEGER NOT NULL DEFAULT 0,
-            weekly_claimed INTEGER NOT NULL DEFAULT 0, frozen INTEGER NOT NULL DEFAULT 0)""")
+            weekly_claimed INTEGER NOT NULL DEFAULT 0, frozen INTEGER NOT NULL DEFAULT 0,
+            vip_claimed_json TEXT NOT NULL DEFAULT '[]', last_ip TEXT DEFAULT '')""")
         c.execute("""CREATE TABLE IF NOT EXISTS withdrawals(
             id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id INTEGER NOT NULL, dc_amount REAL NOT NULL,
             usdt_amount REAL NOT NULL, trc20_address TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
@@ -66,6 +82,12 @@ def init_db():
         c.execute("""CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL)""")
         for k, v in [("festival_mult", "1.25"), ("festival_active", "1"), ("bonus_active", "1")]:
             c.execute("INSERT OR IGNORE INTO settings(k,v) VALUES(?,?)", (k, v))
+        for col in [
+            "ALTER TABLE users ADD COLUMN vip_claimed_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE users ADD COLUMN last_ip TEXT DEFAULT ''",
+        ]:
+            try: c.execute(col)
+            except Exception: pass
 def send_msg(chat_id, text, kb=None):
     if not BOT_TOKEN: return
     p = {"chat_id": chat_id, "text": text}
@@ -75,6 +97,17 @@ def send_msg(chat_id, text, kb=None):
 
 def notify_admins(text):
     for aid in ADMIN_TG_IDS: send_msg(aid, text)
+
+def get_client_ip():
+    xff = request.headers.get("X-Forwarded-For", "")
+    return xff.split(",")[0].strip() if xff else (request.remote_addr or "")
+
+def get_vip_info(total_dep):
+    lv, boost = 0, 0
+    for v in VIP_LEVELS:
+        if total_dep >= v["min_dep"]:
+            lv, boost = v["lv"], v["boost"]
+    return lv, boost
 
 def get_settings():
     with get_db() as c:
@@ -100,23 +133,27 @@ def verify_init_data(init_data, max_age=86400):
 
 def calc_hourly(owned, total_dep, cfg):
     base = sum(int(owned.get(k, 0)) * v["rate"] for k, v in DRAGONS.items())
+    _, vip_boost = get_vip_info(total_dep)
     pct = 0
     if cfg["bonus_active"]:
         if all(int(owned.get(k, 0)) > 0 for k in DRAGONS): pct += 15
-        pct += 25 if total_dep >= 1000 else (12 if total_dep >= 250 else (5 if total_dep >= 50 else 0))
+        pct += vip_boost
     mult = cfg["festival_mult"] if cfg["festival_active"] else 1.0
     return round(base * (1.0 + pct / 100.0) * mult, 2), pct, mult
 
-def ensure_user(u):
+def ensure_user(u, ip=""):
     tid = int(u["id"]); un = u.get("username", ""); now = int(time.time())
     with get_db() as c:
-        if not c.execute("SELECT tg_id FROM users WHERE tg_id=?", (tid,)).fetchone():
-            c.execute("INSERT INTO users(tg_id,username,balance,owned_json,last_collect) VALUES(?,?,5000,'{}',?)", (tid, un, now))
+        row = c.execute("SELECT tg_id FROM users WHERE tg_id=?", (tid,)).fetchone()
+        if not row:
+            c.execute("INSERT INTO users(tg_id,username,balance,owned_json,last_collect,last_ip) VALUES(?,?,5000,'{}',?,?)", (tid, un, now, ip))
+        elif ip:
+            c.execute("UPDATE users SET last_ip=?, username=? WHERE tg_id=?", (ip, un, tid))
     return tid
 
 def auth_user():
     u = verify_init_data(request.headers.get("X-Telegram-Init-Data", ""))
-    return ensure_user(u) if u and "id" in u else None
+    return ensure_user(u, get_client_ip()) if u and "id" in u else None
 
 def build_state(tid):
     cfg = get_settings()
@@ -126,12 +163,17 @@ def build_state(tid):
         wds = c.execute("SELECT id,dc_amount,usdt_amount,trc20_address,status FROM withdrawals WHERE tg_id=? ORDER BY id DESC LIMIT 10", (tid,)).fetchall()
         deps = c.execute("SELECT id,usdt_amount,txid,status FROM deposits WHERE tg_id=? ORDER BY id DESC LIMIT 10", (tid,)).fetchall()
     owned = json.loads(r["owned_json"] or "{}")
-    hourly, pct, mult = calc_hourly(owned, float(r["total_deposited"] or 0), cfg)
+    tot_dep = float(r["total_deposited"] or 0)
+    vip_lv, vip_boost = get_vip_info(tot_dep)
+    hourly, pct, mult = calc_hourly(owned, tot_dep, cfg)
     return {
+        "tg_id": tid, "username": r["username"] or f"Oyuncu_{tid}",
         "balance": round(float(r["balance"]), 2), "hourly": hourly, "boost_pct": pct,
         "festival_mult": mult if cfg["festival_active"] else 1.0, "owned": owned,
         "last_collect": int(r["last_collect"]), "last_spin": int(r["last_spin"]),
-        "vip_tickets": int(r["vip_tickets"] or 0), "total_deposited": round(float(r["total_deposited"] or 0), 2),
+        "vip_tickets": int(r["vip_tickets"] or 0), "total_deposited": round(tot_dep, 2),
+        "vip_level": vip_lv, "vip_boost": vip_boost,
+        "vip_claimed": json.loads(r["vip_claimed_json"] or "[]"),
         "ref_link": f"https://t.me/{BOT_USERNAME}?start=ref_{tid}", "ref_count": ref_cnt,
         "ref_earnings": round(float(r["ref_earnings"] or 0), 2), "streak_day": int(r["streak_day"] or 0),
         "last_streak": int(r["last_streak"] or 0), "weekly_claimed": int(r["weekly_claimed"] or 0),
@@ -147,6 +189,26 @@ def health(): return "ok", 200
 def api_state():
     tid = auth_user()
     return (jsonify({"error": "unauthorized"}), 401) if not tid else jsonify(build_state(tid))
+@app.route("/api/vip_claim", methods=["POST"])
+def api_vip_claim():
+    tid = auth_user()
+    if not tid: return jsonify({"error": "unauthorized"}), 401
+    lv = int((request.get_json(silent=True) or {}).get("level") or 0)
+    cfg = next((v for v in VIP_LEVELS if v["lv"] == lv), None)
+    if not cfg: return jsonify({"error": "invalid_level"}), 400
+    with get_db() as c:
+        r = c.execute("SELECT total_deposited,vip_claimed_json,owned_json,frozen FROM users WHERE tg_id=?", (tid,)).fetchone()
+        if r["frozen"]: return jsonify({"error": "frozen"}), 403
+        if float(r["total_deposited"] or 0) < cfg["min_dep"]: return jsonify({"error": "vip_locked"}), 400
+        claimed = json.loads(r["vip_claimed_json"] or "[]")
+        if lv in claimed: return jsonify({"error": "already_claimed"}), 400
+        claimed.append(lv)
+        owned = json.loads(r["owned_json"] or "{}")
+        if cfg["dragon"]: owned[cfg["dragon"]] = int(owned.get(cfg["dragon"], 0)) + 1
+        c.execute("UPDATE users SET balance=balance+?, vip_tickets=vip_tickets+?, owned_json=?, vip_claimed_json=? WHERE tg_id=?",
+                  (cfg["dc"], cfg["vip"], json.dumps(owned), json.dumps(claimed), tid))
+    return jsonify(build_state(tid))
+
 @app.route("/api/buy", methods=["POST"])
 def api_buy():
     tid = auth_user()
@@ -187,8 +249,7 @@ def api_streak():
         r = c.execute("SELECT streak_day,last_streak,frozen FROM users WHERE tg_id=?", (tid,)).fetchone()
         if r["frozen"]: return jsonify({"error": "frozen"}), 403
         if now - int(r["last_streak"] or 0) < 86400: return jsonify({"error": "cooldown"}), 400
-        nd = (int(r["streak_day"] or 0) % 7) + 1
-        rew = STREAK_REWARDS[nd - 1]
+        nd = (int(r["streak_day"] or 0) % 7) + 1; rew = STREAK_REWARDS[nd - 1]
         c.execute("UPDATE users SET balance=balance+?, streak_day=?, last_streak=? WHERE tg_id=?", (rew, nd, now, tid))
     st = build_state(tid); st["streak_reward"] = rew; return jsonify(st)
 
@@ -274,7 +335,7 @@ def api_admin_overview():
         tot_bal = c.execute("SELECT COALESCE(SUM(balance),0) FROM users").fetchone()[0]
         deps = c.execute("SELECT * FROM deposits WHERE status='pending' ORDER BY id ASC").fetchall()
         wds = c.execute("SELECT * FROM withdrawals WHERE status='pending' ORDER BY id ASC").fetchall()
-        users = c.execute("SELECT tg_id,username,balance,vip_tickets,total_deposited,owned_json,frozen FROM users WHERE CAST(tg_id AS TEXT) LIKE ? OR username LIKE ? ORDER BY total_deposited DESC LIMIT 40", (q, q)).fetchall()
+        users = c.execute("SELECT tg_id,username,balance,vip_tickets,total_deposited,owned_json,frozen,last_ip FROM users WHERE CAST(tg_id AS TEXT) LIKE ? OR username LIKE ? OR last_ip LIKE ? ORDER BY total_deposited DESC LIMIT 50", (q, q, q)).fetchall()
     return jsonify({
         "users_count": u_cnt, "total_deposited": round(float(tot_dep), 2), "total_balance": round(float(tot_bal), 2),
         "settings": get_settings(), "deposits": [dict(x) for x in deps], "withdrawals": [dict(x) for x in wds],
@@ -314,8 +375,7 @@ def api_admin_action():
                 c.execute("UPDATE users SET balance=balance+?, vip_tickets=vip_tickets+?, total_deposited=total_deposited+?, owned_json=? WHERE tg_id=?",
                           (float(d.get("dc") or 0), int(d.get("vip") or 0), float(d.get("dep") or 0), json.dumps(owned), t))
         elif act == "toggle_freeze":
-            t = int(d.get("target_id") or 0)
-            c.execute("UPDATE users SET frozen=CASE WHEN frozen=1 THEN 0 ELSE 1 END WHERE tg_id=?", (t,))
+            c.execute("UPDATE users SET frozen=CASE WHEN frozen=1 THEN 0 ELSE 1 END WHERE tg_id=?", (int(d.get("target_id") or 0),))
         elif act == "settings":
             for k in ("festival_active", "bonus_active"):
                 if k in d: c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)", (k, "1" if d[k] else "0"))
@@ -336,8 +396,8 @@ def webhook():
                         ensure_user({"id": fid, "username": (msg.get("from") or {}).get("username", "")})
                         c.execute("UPDATE users SET referrer_id=? WHERE tg_id=? AND referrer_id IS NULL", (ref_id, fid))
             except Exception: pass
-        kb = {"inline_keyboard": [[{"text": "DracoMint Ejderha Şehri", "web_app": {"url": WEB_APP_URL}}]]}
-        send_msg(cid, "DracoMint Ejderha Şehrine hoş geldin!", kb)
+        kb = {"inline_keyboard": [[{"text": "DracoMint Çiftliği", "web_app": {"url": WEB_APP_URL}}]]}
+        send_msg(cid, "DracoMint Ejderha Çiftliğine hoş geldin!", kb)
     return "ok", 200
 
 init_db()
