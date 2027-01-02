@@ -145,6 +145,20 @@ def init_db():
             "announcement": "Ejderha Sezonu aktif! Yumurta aç, ejderhanı yükselt ve Günlük Boss'u yen.",
             "daily_wheel_dc": "0,25,50,100,200,500",
             "q_daily_claim": "250", "q_daily_spin": "200", "q_weekly_buy": "1500",
+                    c.execute(f"""CREATE TABLE IF NOT EXISTS clans(
+            id {pk}, name TEXT UNIQUE NOT NULL, leader_id {uid_t} NOT NULL, created_at INTEGER NOT NULL)""")
+    for col in [
+        "ALTER TABLE users ADD COLUMN clan_id INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN arena_pts INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN pvp_day TEXT DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN pvp_used INTEGER NOT NULL DEFAULT 0",
+    ]:
+        try:
+            with get_db() as c:
+                c.execute(col)
+        except Exception:
+            pass
+
         }
         for k, v in defaults.items():
             c.execute("INSERT OR IGNORE INTO settings(k,v) VALUES(?,?)", (k, v))
@@ -264,6 +278,23 @@ def build_state(tid):
         wds = c.execute("SELECT id,dc_amount,usdt_amount,trc20_address,status FROM withdrawals WHERE tg_id=? ORDER BY id DESC LIMIT 10", (tid,)).fetchall()
         deps = c.execute("SELECT id,usdt_amount,txid,status FROM deposits WHERE tg_id=? ORDER BY id DESC LIMIT 10", (tid,)).fetchall()
         lb = c.execute("SELECT username,tg_id,monthly_earned,total_deposited FROM users WHERE month_key=? ORDER BY monthly_earned DESC LIMIT 15", (mk,)).fetchall()
+                all_clans = c.execute("""
+            SELECT cl.id, cl.name, cl.leader_id, COUNT(u.tg_id) as mcnt
+            FROM clans cl LEFT JOIN users u ON u.clan_id = cl.id
+            GROUP BY cl.id, cl.name, cl.leader_id""").fetchall()
+        clan_list = []
+        for cl in all_clans:
+            ms = c.execute("SELECT owned_json, levels_json, total_deposited FROM users WHERE clan_id=?", (cl["id"],)).fetchall()
+            cp = sum(calc_hourly_and_power(json.loads(m["owned_json"] or "{}"), json.loads(m["levels_json"] or "{}"), float(m["total_deposited"] or 0), cfg)[3] for m in ms)
+            clan_list.append({"id": cl["id"], "name": cl["name"], "leader_id": cl["leader_id"], "members": cl["mcnt"], "power": cp})
+        clan_list.sort(key=lambda x: x["power"], reverse=True)
+        top3_ids = {x["id"] for x in clan_list[:3]}
+        my_clan_id = int(r["clan_id"] or 0)
+        if my_clan_id in top3_ids:
+            pct += 10
+            hourly = round(hourly * 1.10, 2)
+        my_clan = next((x for x in clan_list if x["id"] == my_clan_id), None)
+        arena_lb = c.execute("SELECT username, tg_id, arena_pts FROM users WHERE arena_pts > 0 ORDER BY arena_pts DESC LIMIT 10").fetchall()
     vip_lv, vip_boost = get_vip_info(tot_dep)
     q = json.loads(r["quests_json"] or "{}"); dkey, wkey = cur_day(), cur_week()
     quests = [
@@ -286,6 +317,10 @@ def build_state(tid):
         "leaderboard": [{"name": x["username"] or f"ID_{x['tg_id']}", "earned": round(float(x["monthly_earned"] or 0), 2), "vip": get_vip_info(float(x["total_deposited"] or 0))[0]} for x in lb],
         "deposit_address": DEPOSIT_TRC20, "min_deposit": MIN_DEPOSIT_USDT,
         "withdrawals": [dict(x) for x in wds], "deposits": [dict(x) for x in deps],
+                "my_clan": my_clan, "clan_bonus": my_clan_id in top3_ids, "top_clans": clan_list[:10],
+        "arena_pts": int(r["arena_pts"] or 0),
+        "pvp_left": max(0, 3 - (int(r["pvp_used"] or 0) if r["pvp_day"] == cur_day() else 0)),
+        "arena_lb": [{"name": x["username"] or f"ID_{x['tg_id']}", "pts": int(x["arena_pts"] or 0)} for x in arena_lb],
     }
 @app.route("/")
 def health(): return "ok", 200
