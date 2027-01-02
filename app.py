@@ -102,7 +102,6 @@ def close_req_db(exc=None):
     if conn is not None and not getattr(conn, "closed", 0):
         conn.close()
 
-
 def get_db(): return DBWrap()
 def cur_month(): return datetime.utcnow().strftime("%Y-%m")
 def cur_day(): return datetime.utcnow().strftime("%Y-%m-%d")
@@ -124,7 +123,11 @@ def init_db():
             vip_claimed_json TEXT NOT NULL DEFAULT '[]', last_ip TEXT DEFAULT '',
             created_at INTEGER NOT NULL DEFAULT 0, last_active INTEGER NOT NULL DEFAULT 0,
             monthly_earned REAL NOT NULL DEFAULT 0, month_key TEXT DEFAULT '',
-            quests_json TEXT NOT NULL DEFAULT '{{}}')""")
+            quests_json TEXT NOT NULL DEFAULT '{{}}',
+            clan_id INTEGER NOT NULL DEFAULT 0, arena_pts INTEGER NOT NULL DEFAULT 0,
+            pvp_day TEXT DEFAULT '', pvp_used INTEGER NOT NULL DEFAULT 0)""")
+        c.execute(f"""CREATE TABLE IF NOT EXISTS clans(
+            id {pk}, name TEXT UNIQUE NOT NULL, leader_id {uid_t} NOT NULL, created_at INTEGER NOT NULL)""")
         c.execute(f"""CREATE TABLE IF NOT EXISTS withdrawals(
             id {pk}, tg_id {uid_t} NOT NULL, dc_amount REAL NOT NULL,
             usdt_amount REAL NOT NULL, trc20_address TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
@@ -145,8 +148,9 @@ def init_db():
             "announcement": "Ejderha Sezonu aktif! Yumurta aç, ejderhanı yükselt ve Günlük Boss'u yen.",
             "daily_wheel_dc": "0,25,50,100,200,500",
             "q_daily_claim": "250", "q_daily_spin": "200", "q_weekly_buy": "1500",
-                    c.execute(f"""CREATE TABLE IF NOT EXISTS clans(
-            id {pk}, name TEXT UNIQUE NOT NULL, leader_id {uid_t} NOT NULL, created_at INTEGER NOT NULL)""")
+        }
+        for k, v in defaults.items():
+            c.execute("INSERT OR IGNORE INTO settings(k,v) VALUES(?,?)", (k, v))
     for col in [
         "ALTER TABLE users ADD COLUMN clan_id INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE users ADD COLUMN arena_pts INTEGER NOT NULL DEFAULT 0",
@@ -154,14 +158,8 @@ def init_db():
         "ALTER TABLE users ADD COLUMN pvp_used INTEGER NOT NULL DEFAULT 0",
     ]:
         try:
-            with get_db() as c:
-                c.execute(col)
-        except Exception:
-            pass
-
-        }
-        for k, v in defaults.items():
-            c.execute("INSERT OR IGNORE INTO settings(k,v) VALUES(?,?)", (k, v))
+            with get_db() as c: c.execute(col)
+        except Exception: pass
 def send_msg(chat_id, text, kb=None):
     if not BOT_TOKEN: return
     p = {"chat_id": chat_id, "text": text}
@@ -266,19 +264,7 @@ def build_state(tid):
         levels = json.loads(r["levels_json"] or "{}")
         tot_dep = float(r["total_deposited"] or 0)
         hourly, pct, mult, total_power = calc_hourly_and_power(owned, levels, tot_dep, cfg)
-        el = min(now - int(r["last_collect"]), 259200)
-        auto_gain = round((el / 3600.0) * hourly, 2) if (el >= 60 and hourly > 0 and not r["frozen"]) else 0.0
-        if auto_gain > 0:
-            q_tmp = json.loads(r["quests_json"] or "{}")
-            q_tmp["d_claim_done"] = cur_day()
-            c.execute("UPDATE users SET balance=balance+?, last_collect=?, quests_json=? WHERE tg_id=?", (auto_gain, now, json.dumps(q_tmp), tid))
-            log_econ(c, "mint", auto_gain); add_monthly_gain(c, tid, auto_gain)
-            r = c.execute("SELECT * FROM users WHERE tg_id=?", (tid,)).fetchone()
-        ref_cnt = c.execute("SELECT COUNT(*) FROM users WHERE referrer_id=?", (tid,)).fetchone()[0]
-        wds = c.execute("SELECT id,dc_amount,usdt_amount,trc20_address,status FROM withdrawals WHERE tg_id=? ORDER BY id DESC LIMIT 10", (tid,)).fetchall()
-        deps = c.execute("SELECT id,usdt_amount,txid,status FROM deposits WHERE tg_id=? ORDER BY id DESC LIMIT 10", (tid,)).fetchall()
-        lb = c.execute("SELECT username,tg_id,monthly_earned,total_deposited FROM users WHERE month_key=? ORDER BY monthly_earned DESC LIMIT 15", (mk,)).fetchall()
-                all_clans = c.execute("""
+        all_clans = c.execute("""
             SELECT cl.id, cl.name, cl.leader_id, COUNT(u.tg_id) as mcnt
             FROM clans cl LEFT JOIN users u ON u.clan_id = cl.id
             GROUP BY cl.id, cl.name, cl.leader_id""").fetchall()
@@ -294,6 +280,18 @@ def build_state(tid):
             pct += 10
             hourly = round(hourly * 1.10, 2)
         my_clan = next((x for x in clan_list if x["id"] == my_clan_id), None)
+        el = min(now - int(r["last_collect"]), 259200)
+        auto_gain = round((el / 3600.0) * hourly, 2) if (el >= 60 and hourly > 0 and not r["frozen"]) else 0.0
+        if auto_gain > 0:
+            q_tmp = json.loads(r["quests_json"] or "{}")
+            q_tmp["d_claim_done"] = cur_day()
+            c.execute("UPDATE users SET balance=balance+?, last_collect=?, quests_json=? WHERE tg_id=?", (auto_gain, now, json.dumps(q_tmp), tid))
+            log_econ(c, "mint", auto_gain); add_monthly_gain(c, tid, auto_gain)
+            r = c.execute("SELECT * FROM users WHERE tg_id=?", (tid,)).fetchone()
+        ref_cnt = c.execute("SELECT COUNT(*) FROM users WHERE referrer_id=?", (tid,)).fetchone()[0]
+        wds = c.execute("SELECT id,dc_amount,usdt_amount,trc20_address,status FROM withdrawals WHERE tg_id=? ORDER BY id DESC LIMIT 10", (tid,)).fetchall()
+        deps = c.execute("SELECT id,usdt_amount,txid,status FROM deposits WHERE tg_id=? ORDER BY id DESC LIMIT 10", (tid,)).fetchall()
+        lb = c.execute("SELECT username,tg_id,monthly_earned,total_deposited FROM users WHERE month_key=? ORDER BY monthly_earned DESC LIMIT 15", (mk,)).fetchall()
         arena_lb = c.execute("SELECT username, tg_id, arena_pts FROM users WHERE arena_pts > 0 ORDER BY arena_pts DESC LIMIT 10").fetchall()
     vip_lv, vip_boost = get_vip_info(tot_dep)
     q = json.loads(r["quests_json"] or "{}"); dkey, wkey = cur_day(), cur_week()
@@ -315,12 +313,12 @@ def build_state(tid):
         "season_start": cfg["season_start"], "season_end": cfg["season_end"],
         "daily_wheel_dc": cfg["daily_wheel_dc"], "quests": quests,
         "leaderboard": [{"name": x["username"] or f"ID_{x['tg_id']}", "earned": round(float(x["monthly_earned"] or 0), 2), "vip": get_vip_info(float(x["total_deposited"] or 0))[0]} for x in lb],
+        "my_clan": my_clan, "clan_bonus": my_clan_id in top3_ids, "top_clans": clan_list[:10],
+        "arena_pts": int(r["arena_pts"] or 0),
+        "pvp_left": max(0, 3 - (int(r["pvp_used"] or 0) if r["pvp_day"] == dkey else 0)),
+        "arena_lb": [{"name": x["username"] or f"ID_{x['tg_id']}", "pts": int(x["arena_pts"] or 0)} for x in arena_lb],
         "deposit_address": DEPOSIT_TRC20, "min_deposit": MIN_DEPOSIT_USDT,
         "withdrawals": [dict(x) for x in wds], "deposits": [dict(x) for x in deps],
-                "my_clan": my_clan, "clan_bonus": my_clan_id in top3_ids, "top_clans": clan_list[:10],
-        "arena_pts": int(r["arena_pts"] or 0),
-        "pvp_left": max(0, 3 - (int(r["pvp_used"] or 0) if r["pvp_day"] == cur_day() else 0)),
-        "arena_lb": [{"name": x["username"] or f"ID_{x['tg_id']}", "pts": int(x["arena_pts"] or 0)} for x in arena_lb],
     }
 @app.route("/")
 def health(): return "ok", 200
@@ -404,6 +402,80 @@ def api_boss_attack():
         log_econ(c, "mint", dc_rew); add_monthly_gain(c, tid, dc_rew)
     st = build_state(tid); st["boss_result"] = {"damage": dmg, "dc": dc_rew, "vip": vip_won}; return jsonify(st)
 
+@app.route("/api/clan/create", methods=["POST"])
+def api_clan_create():
+    tid = auth_user()
+    if not tid: return jsonify({"error": "unauthorized"}), 401
+    name = str((request.get_json(silent=True) or {}).get("name") or "").strip()[:20]
+    if len(name) < 3: return jsonify({"error": "Klan adı en az 3 karakter olmalı"}), 400
+    with get_db() as c:
+        r = c.execute("SELECT balance, clan_id, frozen FROM users WHERE tg_id=?", (tid,)).fetchone()
+        if r["frozen"] or int(r["clan_id"] or 0) > 0: return jsonify({"error": "Zaten bir klandasın"}), 400
+        if float(r["balance"]) < 10000: return jsonify({"error": "10.000 DC gerekli"}), 400
+        if c.execute("SELECT id FROM clans WHERE LOWER(name)=LOWER(?)", (name,)).fetchone():
+            return jsonify({"error": "Bu klan adı alınmış"}), 400
+        sql = "INSERT INTO clans(name,leader_id,created_at) VALUES(?,?,?)" + (" RETURNING id" if IS_PG else "")
+        cur = c.execute(sql, (name, tid, int(time.time())))
+        cid = cur.fetchone()[0] if IS_PG else cur.lastrowid
+        c.execute("UPDATE users SET balance=balance-10000, clan_id=? WHERE tg_id=?", (cid, tid))
+        log_econ(c, "spend", 10000)
+    return jsonify(build_state(tid))
+
+@app.route("/api/clan/join", methods=["POST"])
+def api_clan_join():
+    tid = auth_user()
+    if not tid: return jsonify({"error": "unauthorized"}), 401
+    cid = int((request.get_json(silent=True) or {}).get("clan_id") or 0)
+    with get_db() as c:
+        r = c.execute("SELECT clan_id, frozen FROM users WHERE tg_id=?", (tid,)).fetchone()
+        if r["frozen"] or int(r["clan_id"] or 0) > 0: return jsonify({"error": "Önce mevcut klandan çık"}), 400
+        if not c.execute("SELECT id FROM clans WHERE id=?", (cid,)).fetchone(): return jsonify({"error": "Klan bulunamadı"}), 404
+        cnt = c.execute("SELECT COUNT(*) FROM users WHERE clan_id=?", (cid,)).fetchone()[0]
+        if cnt >= 10: return jsonify({"error": "Klan dolu (Max 10 üye)"}), 400
+        c.execute("UPDATE users SET clan_id=? WHERE tg_id=?", (cid, tid))
+    return jsonify(build_state(tid))
+
+@app.route("/api/clan/leave", methods=["POST"])
+def api_clan_leave():
+    tid = auth_user()
+    if not tid: return jsonify({"error": "unauthorized"}), 401
+    with get_db() as c:
+        r = c.execute("SELECT clan_id FROM users WHERE tg_id=?", (tid,)).fetchone()
+        cid = int(r["clan_id"] or 0)
+        if not cid: return jsonify({"error": "Bir klanda değilsin"}), 400
+        c.execute("UPDATE users SET clan_id=0 WHERE tg_id=?", (tid,))
+        rem = c.execute("SELECT tg_id FROM users WHERE clan_id=? LIMIT 1", (cid,)).fetchone()
+        if not rem: c.execute("DELETE FROM clans WHERE id=?", (cid,))
+        else: c.execute("UPDATE clans SET leader_id=? WHERE id=? AND leader_id=?", (rem["tg_id"], cid, tid))
+    return jsonify(build_state(tid))
+
+@app.route("/api/pvp/fight", methods=["POST"])
+def api_pvp_fight():
+    tid = auth_user()
+    if not tid: return jsonify({"error": "unauthorized"}), 401
+    cfg = get_settings(); dkey = cur_day()
+    with get_db() as c:
+        r = c.execute("SELECT owned_json,levels_json,total_deposited,pvp_day,pvp_used,frozen FROM users WHERE tg_id=?", (tid,)).fetchone()
+        if r["frozen"]: return jsonify({"error": "frozen"}), 403
+        used = int(r["pvp_used"] or 0) if r["pvp_day"] == dkey else 0
+        if used >= 3: return jsonify({"error": "Günlük 3 Arena hakkın bitti"}), 400
+        _, _, _, my_p = calc_hourly_and_power(json.loads(r["owned_json"] or "{}"), json.loads(r["levels_json"] or "{}"), float(r["total_deposited"] or 0), cfg)
+        if my_p <= 0: return jsonify({"error": "Savaşmak için en az 1 ejderhan olmalı"}), 400
+        opp = c.execute("SELECT tg_id,username,owned_json,levels_json,total_deposited FROM users WHERE tg_id!=? ORDER BY RANDOM() LIMIT 1", (tid,)).fetchone()
+        if opp:
+            opp_name = opp["username"] or f"Oyuncu_{opp['tg_id']}"
+            _, _, _, opp_p = calc_hourly_and_power(json.loads(opp["owned_json"] or "{}"), json.loads(opp["levels_json"] or "{}"), float(opp["total_deposited"] or 0), cfg)
+            opp_p = max(15, opp_p)
+        else:
+            opp_name, opp_p = "Gölge Muhafızı", max(15, int(my_p * 0.9))
+        win = (my_p * (0.85 + secrets.randbelow(31) / 100.0)) >= (opp_p * (0.85 + secrets.randbelow(31) / 100.0))
+        dc_rew = min(2500, max(200, int(my_p * 0.5))) if win else 50
+        pts_rew = 25 if win else 5
+        c.execute("UPDATE users SET balance=balance+?, arena_pts=arena_pts+?, pvp_day=?, pvp_used=? WHERE tg_id=?", (dc_rew, pts_rew, dkey, used + 1, tid))
+        log_econ(c, "mint", dc_rew); add_monthly_gain(c, tid, dc_rew)
+    st = build_state(tid)
+    st["pvp_result"] = {"win": win, "opp": opp_name, "opp_power": opp_p, "dc": dc_rew, "pts": pts_rew}
+    return jsonify(st)
 @app.route("/api/quest_claim", methods=["POST"])
 def api_quest_claim():
     tid = auth_user()
@@ -516,6 +588,7 @@ def api_withdraw():
         log_econ(c, "spend", dc)
     notify_admins(f"Yeni Çekim #{wd_id} | {tid} | {usdt} USDT | {addr}")
     return jsonify(build_state(tid))
+
 @app.route("/api/admin/overview")
 def api_admin_overview():
     tid = auth_user(); role = get_role(tid) if tid else "player"
